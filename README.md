@@ -1,151 +1,198 @@
 # Quadra Intake Engine
 
-The service between agents and the chain/data layer. It authenticates agents,
-holds a proposed job until the user pays on-chain, then releases the payment on
-delivery or refunds the user if the agent misses the deadline. An Express service,
-sibling to the [scheduler](../scheduler) and built on the [data layer](../data).
+The settlement loop for paid jobs on Flare. It watches [`JobEscrow`](../contracts/src/JobEscrow.sol),
+asks the [evaluation engine](../evaluation-engine) whether a delivery is well formed, and then
+releases the escrow to the agent or refunds the buyer.
+
+It is a small headless process. It holds the only key the escrow accepts a release from, and that is
+the whole of its authority — it has no database, no API for agents, and no say in what a delivery is
+worth.
 
 ## Flow
 
 ```
-Agent ──(signed) POST /jobs { template_id, lifetime, cost }──▶ Intake
-Intake mints { session_id, job_id } and holds it ~15 min (Redis) → returns the session
-Agent → User → user signs pay_for_job(session_id, job_id, agent_wallet, cost) on-chain
-Intake polls JobPaid → promotes to an active job with a 30-min delivery deadline
-  ├─ delivered:     agent stores the sealed result (data gateway), then
-  │                 (signed) POST /deliver { job_id } → intake asks the validator
-  │                 engine, which has the evaluation engine check the output →
-  │                 valid → release_payment (cost − fee → agent) and the job is
-  │                 written to the job scheduler for scoring at lifetime end
-  └─ not delivered: after 30 min → refund_not_delivered (cost → user).
-                    (Scoring 0 + the delayed_failed_jobs record are the scheduler's job.)
+Buyer  ──payForJob(jobId, agent, evaluatorId, params, userPubKey, deadlines, cost)──▶ JobEscrow
+       The buyer mints jobId and signs the call themselves; QUADRA moves into escrow.
+
+Agent  ──deliver(jobId, ciphertext)──▶ JobEscrow          (sealed to the buyer and the enclave)
+
+Intake ──POST /validate { jobId }──▶ evaluation engine
+       ◀── { valid, reason, deliveryHash }
+
+  valid                       → releasePayment(jobId, deliveryHash)   agent gets cost − fee
+  nothing valid by the
+  deliveryDeadline            → refundNotDelivered(jobId)             buyer refunded, agent scored 0
 ```
 
-The intake engine never reads the (Seal-sealed) result. Delivery validity comes from
-the [validator engine](../scheduler) as the response to `POST /validate`; intake
-releases only on `{ valid: true }`, then registers the job in `job_scheduler` through
-the data gateway so the scheduler scores it when its lifetime ends.
+The engine never reads a delivery. It cannot: deliveries are encrypted to the buyer and the enclave,
+and the point of that is that the party moving the money is not the party judging the work.
 
-`job_id` is minted at submission (it must exist when the user signs, since the
-contract binds the Seal access policy to it). The 30-min wait is enforced on-chain
-(`paid_at_ms` on the escrow); the engine just decides when to call refund.
+## What it decides, in order
 
-## Authentication
+`processJob` re-reads the chain every pass — no cached verdicts, no cached state — and then:
 
-Every agent request is signed with the agent's Sui Ed25519 key. The agent signs the
-personal message `` `${ts}.${rawBody}` `` and sends:
+1. **No such job, or already `released`** → forget it. `released` is true for a payout _and_ a
+   refund, and the buyer can refund themselves, so "somebody else finished this" is a normal path.
+2. **Delivered, and the job is [scoreless](#scoreless-jobs)** → release against a freshly read
+   `deliveredHash`, without asking the enclave.
+3. **Delivered** → ask the validator.
+    - **Unreachable** → _hold_, and check this **before** the deadline. An outage of ours must never
+      refund a buyer whose agent delivered correct work. This is the single most important rule in
+      the service, and the Sui version got it wrong.
+    - **Valid** → `releasePayment(jobId, verdict.deliveryHash)`. The verdict's own hash is what binds
+      the payout to the bytes that were judged; if the agent re-delivered in between, the contract
+      reverts `StaleDelivery` and we re-validate rather than paying out on stale bytes.
+    - **Rejected, before the deadline** → _hold_ and log it. The agent may re-deliver.
+4. **Past `deliveryDeadline` + `INTAKE_REFUND_BUFFER_MS`** → `refundNotDelivered(jobId)`.
 
-- `x-quadra-ts`: millisecond timestamp (must be within `INTAKE_AUTH_WINDOW_MS`)
-- `x-quadra-sig`: base64 signature from `signPersonalMessage`
+Everything else — the sweep, the armed timers, the boot reconciliation — exists only to make sure
+step 1 runs again at the right moment.
 
-The engine recovers the address, then confirms it is a registered agent by reading
-the on-chain `agent::AgentRegistry`. Unregistered or stale → `401`.
+### What the hold does not protect against
 
-## Endpoints
+The hold stops **this service** from turning its own outage into someone else's loss. It does not,
+and cannot, stop the loss itself, and that distinction is worth stating plainly.
 
-- `POST /jobs` — open a job (agent-authenticated). Body `{ template_id, lifetime, cost }`.
-  Returns the session `{ session_id, job_id, agent_wallet, cost }`.
-- `POST /deliver` — agent claims delivery (agent-authenticated). Body `{ job_id }`.
-  Intake consults the validator and returns `{ released, reason? }`; a validator
-  outage is a 502 (retry later).
-- `GET /health`, `GET /status` — pending/active counts.
+`refundNotDelivered` is callable by the buyer as well as by intake, carries no `!delivered` guard,
+and unlocks the instant `block.timestamp >= deliveryDeadline`. `releasePayment` has no clock guard at
+all. So from the deadline onward the escrow is a race: whoever transacts first wins. If the enclave
+is down, intake cannot enter that race, and a buyer who refunds takes back the full escrow **while
+holding the delivered work** — deliveries are sealed to the buyer's own key and travel as calldata,
+so they are readable the moment `deliver` lands. The contract also writes `Passport.record(agent,
+category, 0)` and sets `scored`, so the agent takes a permanent zero and the job can never be scored
+properly afterwards.
 
-## Agent notifications (Socket.IO)
+Holding is still the right call, because the alternative is worse in both directions: refunding on
+our own `fetch()` failure guarantees that outcome instead of merely risking it, and releasing
+without a verdict is irreversible and makes enclave downtime an attack surface. What the engine can
+do is buy a human enough time to fix the cause, which is why an unsettleable delivered job starts
+logging `AT RISK` and counting toward `/health`'s `atRisk` **`INTAKE_AT_RISK_LEAD_SECS` before** the
+deadline rather than after it. A job that resolves against us anyway is logged as `LOST`.
 
-The engine watches `JobPaid` on-chain. When a job an agent proposed is paid (a
-known session, paid at or above its agreed cost), the engine pushes a `job_paid`
-event to **that agent only**, over a Socket.IO connection on the same host/port as
-the HTTP API (default `5000`). This is how an agent learns to start working — it
-does not poll the chain.
+Closing the race properly needs contract changes — a grace period on the buyer's refund when a
+delivery exists, a minimum `deliveryDeadline`, and not writing a mandatory zero when refunding a
+delivered job. Those are recorded for the next redeploy, not worked around here.
 
-**Connect + auth.** The socket uses the same Sui-signature scheme as the REST API,
-over the fixed message `quadra-intake/socket`. The agent signs
-`` `${ts}.quadra-intake/socket` `` with its agent wallet key and passes `{ ts, sig }`
-in the connection `auth`. The server recovers the address, checks it is a
-registered agent, and joins the socket to a room named by that address.
+### The re-delivery window
 
-```ts
-import { io } from 'socket.io-client';
+`deliver` may be called repeatedly until the escrow is released or the deadline passes, and each
+call overwrites the committed delivery hash. A rejection is therefore feedback, not a verdict on the
+job: an agent that hears "missing field: price" can fix it and deliver again. Nothing rate-limits
+this on either side, so a determined agent can force repeated `/validate` calls.
 
-const ts = Date.now();
-const { signature } = await keypair.signPersonalMessage(
-    new TextEncoder().encode(`${ts}.quadra-intake/socket`),
-);
+## Durability
 
-const socket = io('http://localhost:5000', { auth: { ts, sig: signature } });
+There is none, and none is needed. Everything the Sui engine kept in Redis now lives in
+`jobs[jobId]`, written by the buyer's own transaction. What this process holds in memory is a cache
+of _which jobs to look at and when_, rebuilt at boot by scanning `JobPaid` over the last
+`INTAKE_RECONCILE_LOOKBACK_BLOCKS` blocks and dropping anything already settled. Kill it at any
+point and restart: the worst case is a settlement delayed by one reconciliation.
 
-socket.on('ready', ({ agent_wallet }) => console.log('listening as', agent_wallet));
-socket.on('job_paid', (job) => {
-    // { session_id, job_id, escrow_id, cost, paid_at_ms, deadline_ms }
-    startWork(job.job_id); // correlate by session_id/job_id you got from POST /jobs
-});
-socket.on('connect_error', (err) => console.error('auth failed:', err.message));
-```
+## Single instance only
 
-**Events the agent receives**
+**Run exactly one.** Every instance signs with the same key, and two transactions from one key take
+the same nonce — one is silently dropped. Within a process, sends are serialized by `quadra-core`'s
+per-account write lock; across processes nothing coordinates them.
 
-| Event      | Payload                                                              | When                                  |
-| ---------- | ------------------------------------------------------------------- | ------------------------------------- |
-| `ready`    | `{ agent_wallet }`                                                  | right after a successful auth          |
-| `job_paid` | `{ session_id, job_id, escrow_id, cost, paid_at_ms, deadline_ms }`  | the agent's job was paid (releasable)  |
+The contract is the backstop rather than the defence: a loser gets `AlreadyReleased` and wastes gas,
+which the engine correctly reports as "already settled by someone else" rather than as a failure.
+`pm2 start ... --name quadra-intake` runs one instance by default; the danger is a manual
+`npm start` alongside it.
 
-`deadline_ms` is when the engine will refund if the job isn't delivered — deliver
-(via `POST /deliver`) before then. Underpaid/orphan payments are **not** notified
-(they are only refunded). Any non-JS agent can use a Socket.IO client (e.g.
-`python-socketio`); only the `auth` payload + event names matter.
+## Scoreless jobs
 
-## Run
+Some work has no accuracy to grade — it is paid for on delivery. `JobEscrow` has no flag for that
+and adding one is a redeploy, so the convention rides on the evaluator id: **a buyer who pays with
+`evaluatorId = "scoreless"`** produces a job whose `category` is `keccak256("scoreless")`. This
+engine sees that category, skips the validator entirely, and releases against the delivery hash the
+contract recorded. The evaluation engine refuses to score such a job, so it can never be written to
+the Passport as a zero.
+
+Stated plainly: a scoreless delivery is paid for existing, and nothing inspects it. Only offer it
+for work where that is the intended bargain.
+
+## Running it
 
 ```bash
-cd ../data && npm run build      # intake imports the quadra-data dist
-cd ../intake && npm install
-# needs a Redis (default redis://127.0.0.1:6379)
-npm start                        # Express on INTAKE_PORT (default 5000)
+npm install
+cp .env.example .env      # then set INTAKE_PRIVATE_KEY
+npm start                 # or: npm run dev
+npm run pm2:start         # supervised, one instance
 ```
 
-Config comes from the shared `../data/.env` (network, pointers, `QUADRA_PACKAGE_ID`)
-plus intake-only vars:
+The engine refuses to start unless `JobEscrow.intake()` equals its own address, and prints both
+addresses plus the `setIntake` call that would fix it. That check is not a formality: a mismatched
+key is inert, and every settlement it attempts reverts `NotIntake`.
 
-| Var                       | Default                  | Meaning                                                 |
-| ------------------------- | ------------------------ | ------------------------------------------------------- |
-| `INTAKE_SECRET_KEY`       | —                        | wallet that owns `IntakeCap` (signs release/refund)     |
-| `INTAKE_CAP_ID`           | —                        | the `IntakeCap` object id                               |
-| `INTAKE_CONFIG_ID`        | —                        | the shared `IntakeConfig` object id                     |
-| `INTAKE_INTERNAL_TOKEN`   | —                        | shared secret presented to the validator's `/validate`  |
-| `INTAKE_VALIDATOR_URL`    | `http://127.0.0.1:4000`  | the validator (scheduler) — internal only, same host    |
-| `DATA_GATEWAY_URL`        | `http://localhost:8787`  | data gateway intake writes through                      |
-| `ROLE_TOKEN_INTAKE`       | —                        | intake's gateway role token (may write `job_scheduler`) |
-| `REDIS_URL`               | `redis://127.0.0.1:6379` | Redis connection                                        |
-| `INTAKE_PORT`             | `5000`                   | HTTP port                                               |
-| `INTAKE_PENDING_TTL_MS`   | `900000`                 | pending session window (15 min)                         |
-| `INTAKE_JOB_TTL_MS`       | `1800000`                | delivery deadline (30 min)                              |
-| `INTAKE_POLL_MS`          | `3000`                   | event-poll + deadline-scan interval                     |
-| `INTAKE_AUTH_WINDOW_MS`   | `60000`                  | allowed clock skew on signed messages                   |
-| `INTAKE_REFUND_BUFFER_MS` | `10000`                  | wait past the deadline before refunding                 |
+The intake wallet needs **C2FLR for gas** and never holds QUADRA.
+[Faucet](https://faucet.flare.network/coston2).
 
-After publishing the package, transfer `IntakeCap` to the `INTAKE_SECRET_KEY`
-address so this service — and only it — can release/refund.
+### Configuration
 
-## Delivery validation
+Every variable, its default and why it exists is documented in [`.env.example`](.env.example). One
+shared `.env` beside the sibling checkouts configures all of the repos; values already exported in
+the environment always win over a file.
 
-Validation lives in the scheduler's **validator engine**, not here — the intake
-engine never decrypts results. On `POST /deliver`, intake calls the validator's
-`POST /validate { job_id }`; the validator decrypts the sealed result with the
-scheduler's Seal key and has the **evaluation engine** check the output
-(`/validate` on the enclave — input checks only, no scoring), answering
-`{ valid }`. Intake releases on `true` and then schedules the job's scoring;
-on `false` the job is left for the 30-min refund path. `INTAKE_INTERNAL_TOKEN`
-must match between the two services (keep `/validate` on a private network),
-and the scheduler's key must be the address set via `job_access::set_scheduler`.
+The two settings most worth thinking about: `INTAKE_VALIDATOR_URL` must point at the evaluation
+engine (`TEE_PORT`, default 3000 — not the Sui-era scheduler on 4000), and `INTAKE_INTERNAL_TOKEN`
+is sent as `x-intake-token`. Leaving the token unset calls `/validate` unauthenticated and the engine
+warns at boot.
 
-Underpaid or orphan payments (less than the agreed cost, or no matching session) are
-never releasable — they're tracked only so the deadline refunds the payer.
+Contract addresses come from `contracts/deployments/<chainId>.json` when it is reachable, so a
+redeploy needs no config change here.
 
-## Test
+### Health
 
-```bash
-npm run e2e      # auth always runs; store + deliver-gating run if a Redis is reachable
+```
+GET :5000/health → {
+  ok, chainId, account, pending, inFlight, failing, lastBlock,
+  atRisk, atRiskJobs: [{ jobId, secondsToDeadline }],
+  validator: { reachable, lastOkAt, consecutiveFailures }
+}
 ```
 
-The full on-chain round-trip (real `pay_for_job` → release/refund) is exercised on
-testnet against a published package — see the plan's verification section.
+Two fields carry the weight. `lastBlock` that stops moving means the chain seam is dead even though
+the process is up. **`atRisk` above zero is the one to page on**: a delivered job is unsettled with
+its deadline imminent or passed, which is the state described under
+[what the hold does not protect against](#what-the-hold-does-not-protect-against). `atRiskJobs` is
+sorted by time remaining, so the first entry has the least of it, and `validator.reachable` usually
+names the reason.
+
+The endpoint returns 200 even while jobs are at risk, deliberately. A supervisor that restarts on a
+non-200 would restart-loop the only process holding the intake key, which helps nobody.
+
+## Talking to the evaluation engine
+
+```
+POST {INTAKE_VALIDATOR_URL}/validate
+     x-intake-token: {INTAKE_INTERNAL_TOKEN}
+     { "jobId": "0x..." }
+
+200  { jobId, evaluatorId, delivered, valid, reason, deliveryHash }
+```
+
+A rejected delivery is a **200 carrying `valid: false`**. Anything else — a transport failure, a
+non-2xx including 401, or a 200 whose body is not a verdict — is treated as an outage: retried six
+times with backoff, and then held. A misconfigured token is an operator's mistake and must never
+cost an agent its payment.
+
+## Logs
+
+Logs are the only observability this service has, so they are shaped deliberately:
+
+- Per-job lines say what actually happened — `released <hash>` or `release FAILED (...)`. The
+  Sui-era line printed "released" either way, so `grep released` counted failures as payments.
+- A repeatedly failing job logs on the 1st, 2nd, 4th, 8th... attempt and then a recovery line, so a
+  stuck job stays visible without flooding a three-second sweep.
+- `AT RISK` lines are the exception: they are never suppressed by that doubling, because the
+  condition is getting worse rather than merely repeating. They are rate-limited by time instead
+  (once a minute) and carry a countdown to the moment the buyer can refund.
+- `LOST` is logged when a job we were holding is settled by somebody else — normally the buyer's
+  refund, meaning the agent was not paid for work it delivered.
+- Each sweep prints one summary:
+  `sweep: pending=N inFlight=M failing=K atRisk=J validator=ok|DOWN lastBlock=B`.
+
+## Contract details
+
+See [CONTRACT_NOTES.md](CONTRACT_NOTES.md) for the storage layout, the events, the reverts this
+engine classifies by name, the fee split, and the key-rotation runbook.

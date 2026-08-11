@@ -1,96 +1,129 @@
 # Intake engine — on-chain contract notes
 
-These are notes for the **off-chain** intake engine. The Move side lives in
-[`contracts/sources/intake.move`](../contracts/sources/intake.move). No code goes
-in this folder — just how the engine talks to the contract.
+Notes for the **off-chain** intake engine. The contract lives in
+[`contracts/src/JobEscrow.sol`](../contracts/src/JobEscrow.sol). No code goes in this folder — just
+how this engine talks to that contract, and the places where the contract's rules are stricter than
+the engine's.
 
 ## Flow
 
 ```
-User  ──requests job──▶  Agent
-Agent ──{ user, job_id, agent_wallet, cost }──▶  Intake engine        (off-chain)
-Intake engine checks its memory for that exact record.
-  If present, it returns a session to the agent:
-        { session_id, job_id, agent_wallet, cost }                    (off-chain)
-Agent ──forwards session──▶  User
-User  ──signs a contract call: pay_for_job(...)──▶  Quadra contract   (ON-CHAIN)
-Contract locks `cost` $QUADRA in an Escrow and emits `JobPaid`.
-Intake engine watches for `JobPaid` and matches it to the session.   (event)
+User  ──payForJob(jobId, agent, evaluatorId, params, userPubKey, deadlines, cost)──▶  JobEscrow
+      (an ERC-20 pull of QUADRA; the buyer mints jobId themselves and signs the call)
+      Contract stores the Job and emits JobPaid.
 
-  ── delivered ──▶  Intake engine ──release_payment(IntakeCap, ...)──▶ contract
-                    Contract pays agent_wallet (cost − fee); fee → treasury.
+Agent ──deliver(jobId, ciphertext)──▶  JobEscrow
+      Contract stores keccak256(ciphertext) and emits Delivered.
 
-  ── NOT delivered after 30 min ──▶
-        Intake engine ──refund_not_delivered(IntakeCap, ...)──▶ contract
-        Contract refunds `cost` to the user and emits `JobNotDelivered`
-        with agent_score = 0. The intake engine / data layer then:
-          • records the 0 in the agent score DB (Walrus), and
-          • appends the job to the **non-delivered jobs** list on Walrus
-            (via the data layer).
+Intake ──POST /validate {jobId}──▶  evaluation engine (TEE)
+       ◀── { valid, reason, deliveryHash }
+
+  valid            ──releasePayment(jobId, deliveryHash)──▶  agent gets cost − fee, treasury the fee
+  nothing valid by
+  deliveryDeadline ──refundNotDelivered(jobId)──────────▶  buyer refunded, agent scored 0 in Passport
 ```
 
-The off-chain "agent signs a random key" handshake stays off-chain. On-chain, both
-release and refund are gated purely by the `IntakeCap`, so only the intake engine
-can move escrowed funds. The 30-minute wait is enforced on-chain against the
-`paid_at_ms` stored on the escrow (via the `Clock`).
+There is no session, no pre-payment handshake and no off-chain job registry. Everything the engine
+needs is either in `jobs[jobId]` or arrives as an event.
 
-## The stored object (what the contract keeps after the user pays)
+## Authority: an address, not a capability
 
-`pay_for_job` wraps the payment into a shared `Escrow` object — this is the
-on-chain form of the session:
+On Sui the right to move escrow was an `IntakeCap` OBJECT held in a wallet. On Flare it is a plain
+address in storage:
 
-| Field          | Type              | Notes                                             |
-| -------------- | ----------------- | ------------------------------------------------- |
-| `session_id`   | `String`          | the intake engine's session id                    |
-| `job_id`       | `String`          | the job being paid for                            |
-| `agent_wallet` | `address`         | payee; must be a **registered** agent             |
-| `funds`        | `Balance<QUADRA>` | the locked `cost`                                 |
-| `user`         | `address`         | the payer; refunded if the job isn't delivered    |
-| `paid_at_ms`   | `u64`             | payment time; the 30-min refund clock starts here |
+```solidity
+address public intake;                  // JobEscrow
+function setIntake(address) external;   // onlyOwner, emits IntakeChanged
+```
 
-`pay_for_job` **aborts if `agent_wallet` is not registered** — a user can never
-pay an unregistered agent.
+`releasePayment` reverts `NotIntake` for anyone else. Consequences worth knowing:
+
+- **The engine checks this at boot** and refuses to start when `intake()` does not equal its own
+  address, because a mismatched key is not degraded — it is inert, and every settlement reverts.
+- **There is exactly one intake address.** Two engine instances share one key and one nonce; run
+  one. See the single-instance note in the README.
+- **Rotation is a transaction, not a transfer.** See the runbook at the bottom.
+
+## What the contract stores
+
+`jobs(bytes32)` returns nine fields:
+
+| Field              | Type      | Notes                                                    |
+| ------------------ | --------- | -------------------------------------------------------- |
+| `user`             | `address` | the payer; refunded if nothing valid is delivered        |
+| `agent`            | `address` | payee; the only address `deliver` accepts                |
+| `category`         | `bytes32` | `keccak256(bytes(evaluatorId))` — the Passport dimension |
+| `escrow`           | `uint256` | QUADRA held                                              |
+| `deliveryDeadline` | `uint64`  | unix **seconds**; miss it and the escrow refunds         |
+| `lifetimeEnd`      | `uint64`  | unix **seconds**; when the job is scored                 |
+| `delivered`        | `bool`    | something was delivered                                  |
+| `released`         | `bool`    | finished — **true for a payout AND for a refund**        |
+| `scored`           | `bool`    | the Passport word has been written                       |
+
+`evaluatorId`, `params` and `userPubKey` are **emitted, never stored**. Recovering them needs a
+`JobPaid` log scan, which the enclave does (`getJobIntake`). This engine needs none of them: the
+only job metadata it reads is `category`, for the scoreless convention.
+
+Units are **seconds**. The Sui contract's `REFUND_WAIT_MS = 1_800_000` was milliseconds; carrying
+that literal across turns a 30-minute wait into 500 hours.
 
 ## Events to watch
 
-- **`JobPaid`** `{ escrow_id, session_id, job_id, agent_wallet, cost, paid_at_ms }`
-  — emitted on every `pay_for_job`. Match `session_id`/`job_id` to your memory,
-  then keep `escrow_id` (you need it to release or refund). `paid_at_ms` tells you
-  when the 30-minute refund window opens (`paid_at_ms + 30min`).
-- **`PaymentReleased`** `{ escrow_id, agent_wallet, agent_amount, fee }`
-- **`JobNotDelivered`** `{ escrow_id, job_id, agent_wallet, user, refund_amount, agent_score }`
-  — `agent_score` is always `0`. The data layer records this 0 in the agent score
-  DB and appends the job to the non-delivered jobs list (both on Walrus).
+- **`JobPaid(jobId, user, agent, evaluatorId, cost, deliveryDeadline, lifetimeEnd, userPubKey, params)`**
+  — all three indexed slots are used, so filtering by `agent` is free. This engine does not filter:
+  it settles for every agent.
+- **`Delivered(jobId, agent, ciphertextHash)`** — the trigger to validate.
+- **`PaymentReleased(jobId, agent, agentAmount, fee)`** / **`JobNotDelivered(jobId, agent, user, refundAmount)`**
+  — the two terminal states.
+- **`PassportRecordFailed(jobId, agent)`** — the reputation write failed but the money still moved.
+  A refund does not revert because the Passport is unreachable, which is deliberate: escrow must
+  never be trapped by a reputation contract.
 
-## Functions the engine cares about
+## Functions this engine calls
 
-- `pay_for_job(registry, access_registry, session_id, job_id, agent_wallet, payment, clock, ctx)`
-  — called by the **user** (public). Pass the `Clock` (`0x6`).
-- `release_payment(&IntakeCap, &IntakeConfig, escrow, ctx)` — called by the
-  **intake engine** on delivery. Pays `agent_wallet` the cost minus the fee.
-- `refund_not_delivered(&IntakeCap, escrow, clock, ctx)` — called by the
-  **intake engine** when the job was not delivered. Aborts (`ETooEarly`) before
-  `paid_at_ms + 30min`. Refunds the user and emits `JobNotDelivered` (agent → 0).
-- `set_fee(&IntakeCap, &mut IntakeConfig, fee_bps, treasury)` — change the cut
-  and the fee recipient.
+- `releasePayment(bytes32 jobId, bytes32 expectedDeliveryHash)` — **two arguments.** The second is
+  the hash the verdict was about. The contract reverts `StaleDelivery` when it no longer matches
+  `deliveredHash[jobId]`, which is what stops an agent re-delivering underneath a verdict and being
+  paid on bytes nobody judged. Always pass the hash the enclave returned, never a cached one.
+- `refundNotDelivered(bytes32 jobId)` — callable by the intake address **or by `j.user`**. A buyer
+  can always recover their own escrow after the deadline, so a wedged intake engine can never trap
+  funds. It also writes `passport.record(agent, category, 0)` and sets `scored`, so the zero-score
+  bookkeeping the Sui scheduler did is now the contract's job.
+- `jobs`, `deliveredHash`, `intake` — reads.
 
-## The fee (the "percentage cut")
+Preconditions that used to be the engine's problem and are now the contract's:
 
-Stored in the shared `IntakeConfig` object as `fee_bps` (basis points; 10000 =
-100%). **Default at publish: 1000 = 10%.** On `release_payment`:
+- `deliver` requires `msg.sender == j.agent` and rejects anything after `deliveryDeadline`, so a
+  delivery claim can no longer be forged or late.
+- `releasePayment` reverts `NotDelivered` unless an on-chain `deliver()` happened. On Sui,
+  `release_payment` inspected no delivery at all — the off-chain HTTP claim was the only evidence.
+- Underpayment is impossible: `payForJob` pulls exactly `cost`.
+
+Reverts the engine classifies by name: `AlreadyReleased` (finished — by us, by a retry, or by the
+buyer's own refund), `StaleDelivery` (re-validate), `TooEarly` (our clock ran ahead), `NotDelivered`
+(wait), `NotIntake` (wrong key — a boot-time fault).
+
+## The fee
+
+`feeBps` on the escrow, basis points, default **1000 = 10%**, paid to `treasury` on release:
 
 ```
-fee          = cost * fee_bps / 10000      (treasury gets this)
-agent_amount = cost - fee                   (agent_wallet gets this)
+fee         = escrow * feeBps / 10000
+agentAmount = escrow - fee
 ```
 
-Change it any time with `set_fee` (intake engine holds the `IntakeCap`).
+`setFee(uint16, address)` is **`onlyOwner`**. The intake engine no longer has fee authority — the
+Sui version could change it with the same capability that released payments.
 
-## Capability custody
+## Key rotation runbook
 
-At publish, the deployer receives `IntakeCap`. Transfer it to the intake
-engine's wallet so that wallet — and only it — can release/refund/set-fee:
+1. Generate a new key locally. Never print it, never commit it.
+2. Fund the new address with C2FLR for gas ([faucet](https://faucet.flare.network/coston2)). It
+   never needs QUADRA.
+3. As the escrow owner: `setIntake(<new address>)`. This emits `IntakeChanged` and takes effect
+   immediately — the old key stops being able to release on the next block.
+4. Restart the engine with the new `INTAKE_PRIVATE_KEY`. The boot self-check confirms the pairing.
 
-```
-sui client transfer --object-id <IntakeCap> --to <intake-engine-wallet>
-```
+Note that `contracts/deployments/<chainId>.json` carries an `intake` field that goes stale after a
+rotation. Nothing reads it for authority — the boot check reads `intake()` from the chain — but it
+is worth updating so the file does not mislead.
