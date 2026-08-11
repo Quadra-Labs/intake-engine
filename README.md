@@ -85,8 +85,21 @@ this on either side, so a determined agent can force repeated `/validate` calls.
 There is none, and none is needed. Everything the Sui engine kept in Redis now lives in
 `jobs[jobId]`, written by the buyer's own transaction. What this process holds in memory is a cache
 of _which jobs to look at and when_, rebuilt at boot by scanning `JobPaid` over the last
-`INTAKE_RECONCILE_LOOKBACK_BLOCKS` blocks and dropping anything already settled. Kill it at any
-point and restart: the worst case is a settlement delayed by one reconciliation.
+`INTAKE_RECONCILE_LOOKBACK_BLOCKS` blocks and dropping anything already settled. Restart it freely:
+within that window the worst case is a settlement delayed by one reconciliation.
+
+**The window is a real bound, not a formality.** At the default 5000 blocks and Coston2's ~1.8s
+block time it covers roughly **2.5 hours** of downtime. A job paid earlier than that is not in the
+scan, so nothing arms a timer for it and no sweep will ever consider it — it is invisible to this
+process forever, not merely late. Funds are not trapped, because the buyer can always call
+`refundNotDelivered` themselves, but an agent that delivered would go unpaid.
+
+So the lookback must exceed the longest outage you intend to survive, and it interacts with the
+longest `deliveryDeadline` buyers are allowed to set: a job whose deadline is further out than the
+window can be paid, delivered and forgotten across a restart. If downtime approaches the window,
+raise `INTAKE_RECONCILE_LOOKBACK_BLOCKS` before starting back up rather than after — the scan runs
+once, at boot. It costs one `eth_getLogs` per 30 blocks (Coston2's cap), so 5000 blocks is about 167
+requests; widening it is cheap in absolute terms and only paid at startup.
 
 ## Single instance only
 
@@ -135,8 +148,13 @@ the environment always win over a file.
 
 The two settings most worth thinking about: `INTAKE_VALIDATOR_URL` must point at the evaluation
 engine (`TEE_PORT`, default 3000 — not the Sui-era scheduler on 4000), and `INTAKE_INTERNAL_TOKEN`
-is sent as `x-intake-token`. Leaving the token unset calls `/validate` unauthenticated and the engine
-warns at boot.
+is sent as `x-intake-token`.
+
+**The token must be set on both sides to do anything.** This engine sends the header whenever the
+variable is set; the evaluation engine enforces it only when its own `INTAKE_INTERNAL_TOKEN` matches.
+Set it here and not there and the header is ignored; set it there and not here and every `/validate`
+returns 401 — which this engine treats as unreachable, so it holds jobs rather than refunding them,
+and `/health` will show `validator.reachable: false`. Both sides warn at boot when it is unset.
 
 Contract addresses come from `contracts/deployments/<chainId>.json` when it is reachable, so a
 redeploy needs no config change here.
