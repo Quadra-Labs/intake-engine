@@ -5,3 +5,6 @@ dist
 # Local secrets / config (incl. .env.bak) — keep .env.example tracked.
 .env*
 !.env.example
+
+# Tests are local working tools, not shipped artifacts.
+test/
