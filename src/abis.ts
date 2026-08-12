@@ -90,4 +90,24 @@ export const jobEscrowIntakeAbi = [
         inputs: [{ type: 'bytes32', name: 'jobId' }],
         outputs: [],
     },
+
+    // The errors this engine's two writes can actually hit.
+    //
+    // Declared so `classifyWriteError` reads a NAME rather than raw revert bytes: viem can only
+    // populate `errorName` for an error that is in the ABI it was given, and no hand-written copy
+    // in this workspace carried any. Every branch keyed on `AlreadyReleased` or `TooEarly` was
+    // therefore unreachable against a real revert — it looked like a classifier and behaved like a
+    // catch-all.
+    //
+    // `RefundLocked` is new with BUGS.md 42 and cannot be hit by THIS caller: the grace applies to
+    // the buyer, and intake refunds immediately at the deadline. It is declared anyway, because the
+    // alternative to decoding it is an unexplained failure if that ever stops being true.
+    { type: 'error', name: 'NotIntake', inputs: [] },
+    { type: 'error', name: 'NotRefunder', inputs: [] },
+    { type: 'error', name: 'NoJob', inputs: [] },
+    { type: 'error', name: 'AlreadyReleased', inputs: [] },
+    { type: 'error', name: 'NotDelivered', inputs: [] },
+    { type: 'error', name: 'TooEarly', inputs: [] },
+    { type: 'error', name: 'StaleDelivery', inputs: [] },
+    { type: 'error', name: 'RefundLocked', inputs: [] },
 ] as const;

@@ -57,11 +57,15 @@ const AT_RISK_LOG_INTERVAL_MS = 60_000;
 /**
  * How long before a delivered job's deadline an unsettleable job starts shouting.
  *
- * This exists because a warning that fires at the deadline is a warning that fires too late. The
- * buyer's `refundNotDelivered` unlocks at exactly `block.timestamp >= deliveryDeadline`, so the only
- * interval in which a human restarting the enclave can still save the agent's payment is the one
- * BEFORE that. Five minutes is enough to notice a page and restart a service, and short enough that
- * a healthy job waiting out a long delivery window never trips it.
+ * This exists because a warning that fires at the deadline is a warning that fires too late.
+ *
+ * The buyer's option on a DELIVERED job now opens at `deliveryDeadline + REFUND_GRACE_SECS` rather
+ * than at the deadline itself (BUGS.md 42), which adds half an hour to the window an operator has —
+ * but the lead time is kept, and kept measured from the DEADLINE, for two reasons: the grace is the
+ * contract's constant and not this engine's to assume, and the deadline is still the instant after
+ * which this engine can no longer release at all. Five minutes is enough to notice a page and
+ * restart a service, and short enough that a healthy job waiting out a long delivery window never
+ * trips it.
  */
 const DEFAULT_AT_RISK_LEAD_SECS = 300;
 
@@ -94,11 +98,13 @@ export type ProcessResult =
           /**
            * A delivered job we cannot settle, whose deadline is imminent or already passed.
            *
-           * Not an ordinary wait, and it must not be logged like one. The buyer's
-           * `refundNotDelivered` unlocks at `block.timestamp >= deliveryDeadline` and does not
-           * require `!delivered`, so from that instant the escrow is a race this engine can lose —
-           * and losing it costs the agent the payment AND writes a permanent zero to its Passport
-           * for work it actually did.
+           * Not an ordinary wait, and it must not be logged like one. `refundNotDelivered` does not
+           * require `!delivered`, so the escrow is still a race this engine can lose — losing it
+           * costs the agent the payment. Two things soften it since BUGS.md 42: the buyer's option
+           * on a delivered job only opens at `deliveryDeadline + REFUND_GRACE_SECS`, and a refund
+           * of a delivered job no longer writes the permanent Passport zero, so the real score can
+           * still land at `lifetimeEnd`. The payment is still gone, which is why this stays a
+           * warning rather than becoming a note.
            *
            * The flag deliberately turns on BEFORE the deadline (`atRiskLeadSecs`). Warning at the
            * deadline would be warning after the buyer's option has already opened; the only window
@@ -127,8 +133,9 @@ function interpret(outcome: TxOutcome, how: 'released' | 'refunded'): ProcessRes
     switch (outcome.errorName) {
         case 'AlreadyReleased':
             // Someone else settled it. On Flare that is a legitimate path, not a bug: the buyer can
-            // call `refundNotDelivered` themselves once the deadline passes, so a user who got
-            // tired of waiting is indistinguishable from a duplicate of our own send.
+            // call `refundNotDelivered` themselves once the deadline passes (plus
+            // `REFUND_GRACE_SECS` if we delivered), so a user who got tired of waiting is
+            // indistinguishable from a duplicate of our own send.
             return { action: 'done', reason: 'already settled by someone else' };
         case 'TooEarly':
             // Our clock ran ahead of the chain's. The refund buffer exists to make this rare.
@@ -515,15 +522,17 @@ export function runIntakeEngine(deps: EngineDeps): RunningIntakeEngine {
         if (at - entry.riskLoggedAtMs < AT_RISK_LOG_INTERVAL_MS) return;
         entry.riskLoggedAtMs = at;
         const secondsToDeadline = Math.round(entry.deliveryDeadline - at / 1000);
-        // The countdown is the actionable part: it says how long is left to fix the cause, and only
-        // turns into "past" once the buyer's option is genuinely open.
+        // The countdown is the actionable part: it says how long is left to fix the cause. It is
+        // measured to the DEADLINE, which is when THIS engine loses the ability to release — the
+        // buyer's own option on a delivered job opens later, at `+ REFUND_GRACE_SECS`, and that
+        // grace is the contract's to state rather than a number to mirror here.
         const when =
             secondsToDeadline > 0
-                ? `${secondsToDeadline}s before the buyer can refund it`
-                : `${-secondsToDeadline}s past its deadline, the buyer can refund it NOW`;
+                ? `${secondsToDeadline}s before its deadline`
+                : `${-secondsToDeadline}s past its deadline`;
         log(
-            `[intake] AT RISK ${jobId} delivered but unsettled, ${when} — the agent loses both the ` +
-                `payment and its Passport score if that happens: ${reason}`,
+            `[intake] AT RISK ${jobId} delivered but unsettled, ${when} — the agent loses the ` +
+                `payment if the escrow is refunded: ${reason}`,
         );
     }
 
